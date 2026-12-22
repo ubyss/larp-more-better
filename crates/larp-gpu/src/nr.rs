@@ -68,12 +68,11 @@ pub fn resolve_build(value: Option<&str>, arch: crate::mfg::Arch) -> String {
     match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
         Some("fp16") => "fp16".to_owned(),
         Some("fp8") => "fp8".to_owned(),
-        Some("standard" | "std") => "standard".to_owned(),
-        None | Some("" | "auto" | "default") => match arch {
-            crate::mfg::Arch::Ada | crate::mfg::Arch::AmpereTuring => "fp16".to_owned(),
-            crate::mfg::Arch::Blackwell | crate::mfg::Arch::Other => "standard".to_owned(),
+        None | Some("" | "auto" | "default" | "standard" | "std") => match arch {
+            crate::mfg::Arch::Blackwell => "fp8".to_owned(),
+            _ => "fp16".to_owned(),
         },
-        Some(_) => "standard".to_owned(),
+        Some(_) => "unknown".to_owned(),
     }
 }
 
@@ -82,20 +81,15 @@ fn parse_build(value: Option<&str>) -> String {
 }
 
 fn build_named(value: Option<&str>) -> bool {
-    value
-        .map(str::trim)
-        .is_some_and(|v| !v.is_empty() && !v.eq_ignore_ascii_case("auto") && !v.eq_ignore_ascii_case("default"))
+    value.is_some_and(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "" | "auto" | "default" | "standard" | "std"))
 }
 
-fn build_folders(build: &str, named: bool, blackwell: bool) -> Vec<&str> {
-    if build == "fp8" {
-        vec!["fp8", "standard"]
-    } else if named || blackwell {
-        vec![build]
-    } else if build == "fp16" {
-        vec!["fp16", "standard"]
-    } else {
-        vec![build, "fp16"]
+fn build_folders(build: &str, named: bool) -> &'static [&'static str] {
+    match (build, named) {
+        ("fp8", false) => &["fp8", "fp16"],
+        ("fp8", true) => &["fp8"],
+        ("fp16", _) => &["fp16"],
+        _ => &[],
     }
 }
 
@@ -147,52 +141,11 @@ pub fn wanted() -> bool {
     settings().is_some()
 }
 
-fn find_dll_dir(
-    explicit: Option<&Path>,
-    dlss_path: Option<&Path>,
-    exe_dir: Option<&Path>,
-    builds: &[&str],
-) -> Option<PathBuf> {
-    let mut dirs: Vec<PathBuf> = Vec::new();
-    if let Some(p) = explicit.filter(|p| !p.as_os_str().is_empty()) {
-        if p.file_name().is_some_and(|n| n.eq_ignore_ascii_case(DLL_NAME)) {
-            if let Some(parent) = p.parent() {
-                dirs.push(parent.to_path_buf());
-            }
-        } else {
-            dirs.push(p.to_path_buf());
-        }
-    }
-    if let Some(dir) = exe_dir {
-        for build in builds {
-            dirs.push(dir.join("dlssnr").join(build));
-        }
-        dirs.push(dir.join("dlssnr"));
-        dirs.push(dir.join("dlss-nr-compat"));
-        if let Some(root) = dir.parent() {
-            for build in builds {
-                dirs.push(root.join("dlssnr").join(build));
-            }
-            dirs.push(root.join("dlssnr"));
-        }
-    }
-    if let Some(p) = dlss_path.filter(|p| !p.as_os_str().is_empty()) {
-        dirs.push(p.to_path_buf());
-    }
-    if let Some(dir) = exe_dir {
-        dirs.push(dir.join("dlss"));
-        dirs.push(dir.to_path_buf());
-    }
-    dirs.into_iter().find(|dir| dir.join(DLL_NAME).is_file())
-}
-
-fn probed_builds(s: &Settings) -> Vec<&str> {
-    // Do not initialize the host device here: `ngx_dir` also runs from the
-    // Streamline startup thread, before the host exists (#395). `mfg::arch`
-    // reads DXGI without creating the host device.
-    let blackwell = matches!(crate::mfg::arch(), crate::mfg::Arch::Blackwell)
-        || crate::host::host_if_initialized().is_some_and(crate::host::Host::is_nvidia_blackwell);
-    build_folders(&s.build, s.build_named, blackwell)
+fn find_dll_dir(explicit: Option<&Path>, exe_dir: &Path, builds: &[&str]) -> Option<PathBuf> {
+    builds.iter().find_map(|build| {
+        let file = larp_settings_core::pipeline::nr_model_file(exe_dir, explicit, build)?;
+        file.parent().map(Path::to_path_buf)
+    })
 }
 
 fn explicit_dir(path: Option<std::ffi::OsString>, dir: Option<std::ffi::OsString>) -> Option<PathBuf> {
@@ -204,9 +157,9 @@ pub(crate) fn ngx_dir() -> Option<&'static PathBuf> {
     let s = settings()?;
     DIR.get_or_init(|| {
         let explicit = explicit_dir(std::env::var_os("LARP_DLSS_NR_PATH"), std::env::var_os("LARP_DLSS_NR_DIR"));
-        let dlss_path = std::env::var("LARP_DLSS_PATH").ok().map(PathBuf::from);
-        let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf));
-        let found = find_dll_dir(explicit.as_deref(), dlss_path.as_deref(), exe_dir.as_deref(), &probed_builds(s));
+        // Called during Streamline startup: no host/device creation from this path (#395).
+        let exe = std::env::current_exe().ok()?;
+        let found = find_dll_dir(explicit.as_deref(), exe.parent()?, build_folders(&s.build, s.build_named));
         if let Some(dir) = &found {
             tracing::info!(dir = %dir.display(), "DLSS 5 neural rendering: model folder");
         }
@@ -248,7 +201,15 @@ fn live(field: usize, start: f32) -> f32 {
 }
 
 pub(crate) fn on() -> bool {
-    settings().is_some() && GIVEN_UP.get().is_none()
+    let Some(s) = settings() else { return false };
+    if GIVEN_UP.get().is_some() {
+        return false;
+    }
+    if ngx_dir().is_none() {
+        give_up(format!("no matching {} model slot; continuing without NR", s.build));
+        return false;
+    }
+    true
 }
 
 static GIVEN_UP: OnceLock<String> = OnceLock::new();
@@ -336,7 +297,7 @@ fn capability_block_reason(caps: Capabilities, explicit_feature: bool) -> Option
             |code| format!("{code} / {}", result_text(code as u32)),
         );
         let hint = if caps.init_result == Some(NGX_FEATURE_NOT_FOUND) {
-            r" — NGX did not load nvngx_dlssnr.dll (verify a signed NVIDIA Blackwell nvngx_dlssnr.dll is in bin\dlssnr\ or bin\dlssnr\standard\; unsigned community openNR builds are rejected by signed NGX)"
+            r" — NGX did not load nvngx_dlssnr.dll (verify a signed NVIDIA nvngx_dlssnr.dll is in the selected bin\dlssnr\fp8 or bin\dlssnr\fp16 slot; unsigned community openNR builds are rejected by signed NGX)"
         } else {
             ""
         };
@@ -524,8 +485,8 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, ngx: &Ngx,
     }
     if ngx_dir().is_none() {
         give_up(format!(
-            "{DLL_NAME} not found (expected in LARP_DLSS_NR_PATH, LARP_DLSS_NR_DIR, bin\\dlssnr\\{}, bin\\dlssnr, LARP_DLSS_PATH or bin\\dlss)",
-            probed_builds(s).join(", bin\\dlssnr\\")
+            "{DLL_NAME} not found for precision {} (use a matching bin\\dlssnr\\fp8 or bin\\dlssnr\\fp16 directory)",
+            s.build
         ));
         return;
     }
@@ -715,76 +676,25 @@ mod tests {
         assert_eq!(resolve_build(None, crate::mfg::Arch::Ada), "fp16");
         assert_eq!(resolve_build(None, crate::mfg::Arch::AmpereTuring), "fp16");
         assert_eq!(resolve_build(Some(""), crate::mfg::Arch::Ada), "fp16");
-        assert_eq!(resolve_build(None, crate::mfg::Arch::Blackwell), "standard");
-        assert_eq!(resolve_build(None, crate::mfg::Arch::Other), "standard");
-        assert_eq!(resolve_build(Some("standard"), crate::mfg::Arch::Ada), "standard");
+        assert_eq!(resolve_build(None, crate::mfg::Arch::Blackwell), "fp8");
+        assert_eq!(resolve_build(None, crate::mfg::Arch::Other), "fp16");
+        assert_eq!(resolve_build(Some("standard"), crate::mfg::Arch::Ada), "fp16");
         assert_eq!(resolve_build(Some("FP16"), crate::mfg::Arch::Blackwell), "fp16");
         assert_eq!(resolve_build(Some(" fp8 "), crate::mfg::Arch::Ada), "fp8");
-        assert_eq!(resolve_build(Some("int4"), crate::mfg::Arch::Ada), "standard");
+        assert_eq!(resolve_build(Some("int4"), crate::mfg::Arch::Ada), "unknown");
     }
 
     #[test]
-    fn an_unset_build_also_looks_in_the_fp16_folder_on_cards_before_blackwell() {
-        assert!(!build_named(None));
-        assert!(!build_named(Some("")));
-        assert!(!build_named(Some("  ")));
-        assert!(!build_named(Some("auto")));
-        assert!(!build_named(Some("default")));
-        assert_eq!(build_folders("standard", false, false), ["standard", "fp16"]);
-        assert_eq!(build_folders("fp16", false, false), ["fp16", "standard"]);
-    }
-
-    #[test]
-    fn a_blackwell_card_or_a_named_build_looks_in_its_own_folder_only() {
-        assert_eq!(build_folders("standard", false, true), ["standard"]);
-        assert!(build_named(Some("standard")));
-        assert!(build_named(Some("FP16")));
-        assert_eq!(build_folders("standard", true, false), ["standard"]);
-        assert_eq!(build_folders("standard", true, true), ["standard"]);
-        assert_eq!(build_folders("fp16", true, false), ["fp16"]);
-        assert_eq!(build_folders("fp16", true, true), ["fp16"]);
-    }
-
-    #[test]
-    fn the_fp16_only_install_is_found_when_no_build_is_named_and_not_when_standard_is() {
-        let root = std::env::temp_dir().join(format!("larp-nr-fp16-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        let fp16 = root.join("dlssnr").join("fp16");
-        std::fs::create_dir_all(&fp16).unwrap();
-        std::fs::write(fp16.join(DLL_NAME), b"stub").unwrap();
-        let unset_before_blackwell = build_folders("standard", false, false);
-        assert_eq!(find_dll_dir(None, None, Some(&root), &unset_before_blackwell), Some(fp16.clone()));
-        assert_eq!(find_dll_dir(None, None, Some(&root), &build_folders("standard", true, false)), None);
-        assert_eq!(find_dll_dir(None, None, Some(&root), &build_folders("standard", false, true)), None);
-
-        let standard = root.join("dlssnr").join("standard");
-        std::fs::create_dir_all(&standard).unwrap();
-        std::fs::write(standard.join(DLL_NAME), b"stub").unwrap();
-        assert_eq!(find_dll_dir(None, None, Some(&root), &unset_before_blackwell), Some(standard));
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-
-    #[test]
-    fn the_launcher_nr_folder_and_fp8_build_are_found() {
+    fn typed_model_slots_and_auto_fallback() {
+        assert_eq!(build_folders("fp8", build_named(Some("fp8"))), &["fp8"]);
+        assert_eq!(build_folders("fp16", build_named(None)), &["fp16"]);
+        for auto in [None, Some("auto"), Some("default"), Some("standard"), Some("  ")] {
+            assert_eq!(build_folders("fp8", build_named(auto)), &["fp8", "fp16"]);
+        }
         let os = |v: &str| Some(std::ffi::OsString::from(v));
         assert_eq!(explicit_dir(os("a"), os("b")), Some(PathBuf::from("a")));
         assert_eq!(explicit_dir(os(""), os("b")), Some(PathBuf::from("b")));
-        assert_eq!(explicit_dir(None, os("b")), Some(PathBuf::from("b")));
         assert_eq!(explicit_dir(None, os("")), None);
-
-        let root = std::env::temp_dir().join(format!("larp-nr-fp8-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        let fp8 = root.join("dlssnr").join("fp8");
-        std::fs::create_dir_all(&fp8).unwrap();
-        std::fs::write(fp8.join(DLL_NAME), b"stub").unwrap();
-        let build = resolve_build(Some("fp8"), crate::mfg::Arch::Blackwell);
-        let folders = build_folders(&build, build_named(Some("fp8")), true);
-        assert_eq!(folders, ["fp8", "standard"]);
-        assert_eq!(find_dll_dir(None, None, Some(&root), &folders), Some(fp8.clone()));
-        let launcher = explicit_dir(None, Some(fp8.clone().into_os_string()));
-        assert_eq!(find_dll_dir(launcher.as_deref(), None, None, &folders), Some(fp8));
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -837,39 +747,23 @@ mod tests {
     }
 
     #[test]
-    fn dll_discovery_prefers_build_folder_and_handles_missing_cleanly() {
-        let root = std::env::temp_dir().join(format!(
-            "larp-nr-test-{}-{}",
-            std::process::id(),
-            RUNS.load(Relaxed)
-        ));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).unwrap();
-        assert_eq!(find_dll_dir(None, None, Some(&root), &["standard"]), None);
-
-        let dlss = root.join("dlss");
-        std::fs::create_dir_all(&dlss).unwrap();
-        std::fs::write(dlss.join(DLL_NAME), b"stub").unwrap();
-        assert_eq!(find_dll_dir(None, None, Some(&root), &["standard"]), Some(dlss.clone()));
-
-        let fp16 = root.join("dlssnr").join("fp16");
-        std::fs::create_dir_all(&fp16).unwrap();
-        std::fs::write(fp16.join(DLL_NAME), b"stub").unwrap();
-        assert_eq!(find_dll_dir(None, None, Some(&root), &["fp16"]), Some(fp16.clone()));
-        assert_eq!(find_dll_dir(None, None, Some(&root), &["standard"]), Some(dlss));
-
-        // Root `dlssnr` beside `bin/` and `bin/dlss-nr-compat` fallback are also discovered.
-        let nested_bin = root.join("nested").join("bin");
-        let root_nr = root.join("nested").join("dlssnr");
-        std::fs::create_dir_all(&nested_bin).unwrap();
-        std::fs::create_dir_all(&root_nr).unwrap();
-        std::fs::write(root_nr.join(DLL_NAME), b"stub").unwrap();
-        assert_eq!(find_dll_dir(None, None, Some(&nested_bin), &["standard"]), Some(root_nr));
-        let compat = nested_bin.join("dlss-nr-compat");
-        std::fs::create_dir_all(&compat).unwrap();
-        std::fs::write(compat.join(DLL_NAME), b"stub").unwrap();
-        assert_eq!(find_dll_dir(None, None, Some(&nested_bin), &["standard"]), Some(compat));
-        let _ = std::fs::remove_dir_all(&root);
+    fn dlss_nr_discovery_never_loads_a_different_precision_for_a_named_request() {
+        let root = std::env::temp_dir().join(format!("larp-nr-slots-{}", std::process::id()));
+        let fp8 = root.join("dlssnr/fp8");
+        let fp16 = root.join("dlssnr/fp16");
+        let standard = root.join("dlssnr/standard");
+        for dir in [&fp16, &standard] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join(DLL_NAME), b"fixture").unwrap();
+        }
+        assert_eq!(find_dll_dir(None, &root, &["fp8"]), None);
+        assert_eq!(find_dll_dir(Some(&fp16), &root, &["fp8"]), None);
+        assert_eq!(find_dll_dir(None, &root, &["fp8", "fp16"]), Some(fp16.clone()));
+        std::fs::create_dir_all(&fp8).unwrap();
+        std::fs::write(fp8.join(DLL_NAME), b"FP8 fixture").unwrap();
+        assert_eq!(find_dll_dir(Some(&fp16.join(DLL_NAME)), &root, &["fp8"]), Some(fp8.clone()));
+        assert_eq!(find_dll_dir(None, &root, &["fp8", "fp16"]), Some(fp8));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

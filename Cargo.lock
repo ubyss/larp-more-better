@@ -435,6 +435,7 @@ dependencies = [
  "larp-formats",
  "larp-ingame-ui",
  "larp-pipeline",
+ "larp-settings-core",
  "larp-shader",
  "larp-tracy",
  "larp-ui",

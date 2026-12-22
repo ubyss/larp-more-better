@@ -404,8 +404,7 @@ pub struct InstallDllProbe {
     pub has_external_mfg_dll: bool,
     pub has_xess_fg_dll: bool,
     pub has_dlss5_fp8: bool,
-    pub has_dlss5_fp16_or_standard: bool,
-    pub has_external_dlss5_override_dir: bool,
+    pub has_dlss5_fp16: bool,
 }
 
 const STREAMLINE_REQUIRED_DLLS: [&str; 5] = [
@@ -415,6 +414,26 @@ const STREAMLINE_REQUIRED_DLLS: [&str; 5] = [
     "sl.reflex.dll",
     "sl.pcl.dll",
 ];
+
+/// Resolve one precision only. An override may name the file or its directory;
+/// generic/legacy folders cannot identify a model as either FP8 or FP16.
+/// File presence is a capability hint; it never replaces the NVIDIA signer or NGX checks.
+pub fn nr_model_file(bin_dir: &Path, nr_override: Option<&Path>, precision: &str) -> Option<std::path::PathBuf> {
+    const FILE: &str = "nvngx_dlssnr.dll";
+    if !matches!(precision, "fp8" | "fp16") {
+        return None;
+    }
+    let override_file = nr_override.and_then(|path| {
+        let dir = if path.file_name().is_some_and(|name| name.eq_ignore_ascii_case(FILE)) {
+            path.parent()?
+        } else {
+            path
+        };
+        dir.file_name().is_some_and(|name| name.eq_ignore_ascii_case(precision)).then(|| dir.join(FILE))
+    });
+    override_file.into_iter().chain(std::iter::once_with(|| bin_dir.join("dlssnr").join(precision).join(FILE)))
+        .find(|file| file.is_file())
+}
 
 /// Probes runtime DLL layout under `bin_dir` using the single canonical layout
 /// shared by engine and launcher:
@@ -465,13 +484,6 @@ pub fn probe_install_dlls_with_overrides(
             .find(|dir| dir.join("sl.interposer.dll").is_file())
     };
     let has_sl = |dll: &str| sl_dir.as_ref().is_some_and(|dir| dir.join(dll).is_file());
-    let nr_override = nr_override_dir.is_some_and(|dir| {
-        if dir.is_file() {
-            true
-        } else {
-            dir.join("nvngx_dlssnr.dll").is_file()
-        }
-    });
     InstallDllProbe {
         has_streamline_interposer: has_sl(STREAMLINE_REQUIRED_DLLS[0]),
         has_streamline_common: has_sl(STREAMLINE_REQUIRED_DLLS[1]),
@@ -486,10 +498,8 @@ pub fn probe_install_dlls_with_overrides(
             || exists(&["mfg", "MFGUnlocker.dll"])
             || exists(&["MFGUnlocker.dll"]),
         has_xess_fg_dll: exists(&["xess", "libxess_fg.dll"]) || exists(&["libxess_fg.dll"]),
-        has_dlss5_fp8: exists(&["dlssnr", "fp8", "nvngx_dlssnr.dll"]),
-        has_dlss5_fp16_or_standard: exists(&["dlssnr", "fp16", "nvngx_dlssnr.dll"])
-            || exists(&["dlssnr", "standard", "nvngx_dlssnr.dll"]),
-        has_external_dlss5_override_dir: nr_override,
+        has_dlss5_fp8: nr_model_file(bin_dir, nr_override_dir, "fp8").is_some(),
+        has_dlss5_fp16: nr_model_file(bin_dir, nr_override_dir, "fp16").is_some(),
     }
 }
 
@@ -548,8 +558,8 @@ pub fn normalize_caps(probe: &RawHardwareProbe) -> SystemCaps {
         has_mfg_unlocker_dll: d.has_external_mfg_dll
             || (gpu_vendor == GpuVendor::Nvidia && nvidia_arch == NvidiaArch::Ada40),
         has_xess_fg_dll: d.has_xess_fg_dll,
-        has_dlss5_fp8: d.has_dlss5_fp8 || d.has_external_dlss5_override_dir,
-        has_dlss5_fp16: d.has_dlss5_fp16_or_standard || d.has_external_dlss5_override_dir,
+        has_dlss5_fp8: d.has_dlss5_fp8,
+        has_dlss5_fp16: d.has_dlss5_fp16,
         hdr_capable: probe.hdr_capable.unwrap_or(true),
         vrr_capable: probe.vrr_capable.unwrap_or(true),
         refresh_hz: probe.refresh_hz,
@@ -571,9 +581,7 @@ pub struct RawSystemFacts {
     pub has_external_mfg_dll: bool,
     pub has_xess_fg_dll: bool,
     pub has_dlss5_fp8: bool,
-    pub has_dlss5_fp16_or_standard: bool,
-    /// An explicit override directory containing the NR DLL.
-    pub has_external_dlss5_override_dir: bool,
+    pub has_dlss5_fp16: bool,
     pub hdr_capable: Option<bool>,
     pub vrr_capable: Option<bool>,
     pub refresh_hz: Option<u32>,
@@ -591,8 +599,8 @@ pub fn caps_from_facts(facts: &RawSystemFacts) -> SystemCaps {
         has_dlssg_dll: facts.has_dlssg_dll,
         has_mfg_unlocker_dll: facts.has_external_mfg_dll || facts.nvidia_arch == NvidiaArch::Ada40,
         has_xess_fg_dll: facts.has_xess_fg_dll,
-        has_dlss5_fp8: facts.has_dlss5_fp8 || facts.has_external_dlss5_override_dir,
-        has_dlss5_fp16: facts.has_dlss5_fp16_or_standard || facts.has_external_dlss5_override_dir,
+        has_dlss5_fp8: facts.has_dlss5_fp8,
+        has_dlss5_fp16: facts.has_dlss5_fp16,
         hdr_capable: facts.hdr_capable.unwrap_or(true),
         vrr_capable: facts.vrr_capable.unwrap_or(true),
         refresh_hz: facts.refresh_hz,
@@ -1219,19 +1227,12 @@ mod tests {
     }
 
     #[test]
-    fn dlss5_standard_folder_counts_as_fp16() {
-        let mut facts = RawSystemFacts {
-            has_dlss5_fp16_or_standard: true,
-            ..RawSystemFacts::default()
-        };
-        let caps = caps_from_facts(&facts);
-        assert!(caps.has_dlss5_fp16);
-        assert!(!caps.has_dlss5_fp8);
-        facts.has_dlss5_fp16_or_standard = false;
-        facts.has_external_dlss5_override_dir = true;
-        let caps = caps_from_facts(&facts);
-        assert!(caps.has_dlss5_fp16);
-        assert!(caps.has_dlss5_fp8);
+    fn model_capabilities_remain_independent() {
+        for (fp8, fp16) in [(false, false), (true, false), (false, true), (true, true)] {
+            let facts = RawSystemFacts { has_dlss5_fp8: fp8, has_dlss5_fp16: fp16, ..RawSystemFacts::default() };
+            let caps = caps_from_facts(&facts);
+            assert_eq!((caps.has_dlss5_fp8, caps.has_dlss5_fp16), (fp8, fp16));
+        }
     }
 
     #[test]

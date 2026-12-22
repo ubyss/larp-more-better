@@ -334,6 +334,7 @@ fn hardware_probe_caps(
     })
 }
 
+#[cfg(test)]
 const NR_DLL: &str = "nvngx_dlssnr.dll";
 
 /// The DLSS 5 NR folder named by `LARP_DLSS_NR_PATH` or `LARP_DLSS_NR_DIR`, which the runtime
@@ -361,12 +362,8 @@ fn nvidia_arch() -> NvidiaArch {
 
 /// The `bin/dlssnr` folder holding the model of `build` (`fp8` or `fp16`).
 pub fn nr_model_dir(exe_dir: &Path, build: &str) -> Option<PathBuf> {
-    let root = exe_dir.join("dlssnr");
-    let folders: &[&str] = if build == "fp16" { &["fp16", "standard"] } else { &[build] };
-    folders
-        .iter()
-        .map(|folder| root.join(folder))
-        .find(|dir| dir.join(NR_DLL).is_file())
+    larp_settings_core::pipeline::nr_model_file(exe_dir, None, build)
+        .and_then(|file| file.parent().map(Path::to_path_buf))
 }
 
 /// Environment the startup applies so the runtime starts with what the pipeline resolved: the
@@ -817,7 +814,7 @@ mod tests {
             std::fs::create_dir_all(path.parent().unwrap()).expect("dir");
             std::fs::write(&path, b"").expect("dll");
         }
-        let override_dir = dir.join("nr-elsewhere");
+        let override_dir = dir.join("nr-elsewhere/fp16");
         std::fs::create_dir_all(&override_dir).expect("nr dir");
         std::fs::write(override_dir.join(NR_DLL), b"").expect("nr dll");
         let display = larp_gpu::sysprobe::DisplayFacts {
@@ -830,7 +827,7 @@ mod tests {
         let caps = hardware_probe_caps(&dir, Some(display), || NvidiaArch::Ada40, false, None, None, Some(&override_dir), Some(144));
         assert_eq!((caps.gpu_vendor, caps.nvidia_arch, caps.vram_mib), (GpuVendor::Nvidia, NvidiaArch::Ada40, 16 << 10));
         assert!(caps.has_streamline_dll && caps.has_dlssg_dll && caps.has_xess_fg_dll);
-        assert!(caps.has_dlss5_fp8 && caps.has_dlss5_fp16, "an override folder counts for both builds");
+        assert!(!caps.has_dlss5_fp8 && caps.has_dlss5_fp16, "a named override counts only for its own precision");
         assert!(caps.hdr_capable && !caps.vrr_capable && !caps.hags_enabled);
         let unknown = hardware_probe_caps(&temp_dir("facts-none"), None, || unreachable!(), true, None, None, None, None);
         assert_eq!((unknown.gpu_vendor, unknown.nvidia_arch), (GpuVendor::Nvidia, NvidiaArch::Blackwell50));

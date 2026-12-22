@@ -455,46 +455,31 @@ mod tests {
     }
 
     #[test]
-    fn dlss_nr_standard_is_fp16_and_overrides_support_both_builds() -> Result<()> {
+    fn dlss_nr_picker_matches_verified_file_without_cross_precision_aliases() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let root = dir.path();
         let mut cfg = LmbConfig::default();
-        let hw = discover::Hardware {
-            vendor: Some(0x10de),
-            gpu: Some("GeForce RTX 4090".into()),
-            dedicated_mib: Some(24 * 1024),
-            ..Default::default()
-        };
+        let hw = discover::Hardware { vendor: Some(0x10de), gpu: Some("GeForce RTX 5080".into()),
+            dedicated_mib: Some(16 * 1024), ..Default::default() };
         cfg.graphics.dlss_nr = true;
-        let standard = root.join("bin/dlssnr/standard/nvngx_dlssnr.dll");
-        fs::create_dir_all(standard.parent().unwrap())?;
-        fs::write(&standard, [])?;
+        for name in ["standard", "fp8"] {
+            let file = root.join("bin/dlssnr").join(name).join("nvngx_dlssnr.dll");
+            fs::create_dir_all(file.parent().unwrap())?;
+            fs::write(file, name)?;
+        }
+        cfg.overrides.insert("LARP_DLSS_NR_PATH".into(), "bin/dlssnr/fp8/nvngx_dlssnr.dll".into());
         let caps = system_caps(root, &hw, &cfg);
-        assert!(caps.has_dlss5_fp16 && !caps.has_dlss5_fp8);
-        assert_eq!(
-            effective_pipeline(root, &cfg, &hw).dlss5_nr.effective,
-            "fp16"
-        );
-        assert_eq!(
-            crate::nvidia::find_dlss_nr(root, "fp16")?
-                .context("standard DLSS NR model")?
-                .canonicalize()?,
-            standard.canonicalize()?
-        );
-
-        let override_dir = root.join("Custom Model");
-        fs::create_dir(&override_dir)?;
-        let dll = override_dir.join("nvngx_dlssnr.dll");
-        fs::write(&dll, [])?;
-        cfg.overrides
-            .insert("LARP_DLSS_NR_DIR".into(), "Custom Model".into());
+        assert!(caps.has_dlss5_fp8 && !caps.has_dlss5_fp16);
+        assert_eq!(effective_pipeline(root, &cfg, &hw).dlss5_nr.effective, "fp8");
+        assert_eq!(crate::nvidia::find_dlss_nr(root, &cfg, "fp16"), None);
+        let fp16 = root.join("custom/fp16/nvngx_dlssnr.dll");
+        fs::create_dir_all(fp16.parent().unwrap())?;
+        fs::write(&fp16, b"fp16")?;
+        cfg.overrides.insert("LARP_DLSS_NR_PATH".into(), "custom/fp16".into());
         let caps = system_caps(root, &hw, &cfg);
         assert!(caps.has_dlss5_fp8 && caps.has_dlss5_fp16);
-        cfg.overrides.insert(
-            "LARP_DLSS_NR_PATH".into(),
-            "Custom Model/nvngx_dlssnr.dll".into(),
-        );
-        assert_eq!(crate::nvidia::dlss_nr_override(root, &cfg), Some(dll));
+        assert_eq!(crate::nvidia::find_dlss_nr(root, &cfg, "fp16"), Some(fp16));
+        assert_eq!(crate::nvidia::find_dlss_nr(root, &cfg, "fp8"), Some(root.join("bin/dlssnr/fp8/nvngx_dlssnr.dll")));
         Ok(())
     }
 

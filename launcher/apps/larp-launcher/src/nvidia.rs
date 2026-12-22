@@ -27,7 +27,6 @@ const STREAMLINE_DLLS: &[&str] = &[
 ];
 
 const DLSSG_DLL: &str = "nvngx_dlssg.dll";
-const DLSSNR_DLL: &str = "nvngx_dlssnr.dll";
 const DLSSG_DIRS: &[&str] = &["bin/dlss", "bin/streamline", "bin"];
 
 fn override_path(root: &Path, cfg: &LmbConfig, key: &str) -> Option<PathBuf> {
@@ -57,27 +56,10 @@ pub(crate) fn find_dlssg(root: &Path, cfg: &LmbConfig) -> Result<Option<PathBuf>
     find_in_dirs(root, DLSSG_DIRS, DLSSG_DLL)
 }
 
-pub(crate) fn dlss_nr_override(root: &Path, cfg: &LmbConfig) -> Option<PathBuf> {
-    let path = override_path(root, cfg, "LARP_DLSS_NR_PATH")
-        .or_else(|| override_path(root, cfg, "LARP_DLSS_NR_DIR"))?;
-    let dll = if path
-        .file_name()
-        .is_some_and(|name| name.eq_ignore_ascii_case(DLSSNR_DLL))
-    {
-        path.with_file_name(DLSSNR_DLL)
-    } else {
-        path.join(DLSSNR_DLL)
-    };
-    dll.is_file().then_some(dll)
-}
-
-pub(crate) fn find_dlss_nr(root: &Path, build: &str) -> Result<Option<PathBuf>> {
-    let dirs: &[&str] = match build {
-        "fp8" => &["bin/dlssnr/fp8"],
-        "fp16" => &["bin/dlssnr/fp16", "bin/dlssnr/standard"],
-        _ => return Ok(None),
-    };
-    find_in_dirs(root, dirs, DLSSNR_DLL)
+pub(crate) fn find_dlss_nr(root: &Path, cfg: &LmbConfig, build: &str) -> Option<PathBuf> {
+    let nr_override = override_path(root, cfg, "LARP_DLSS_NR_PATH")
+        .or_else(|| override_path(root, cfg, "LARP_DLSS_NR_DIR"));
+    larp_settings_core::pipeline::nr_model_file(&root.join("bin"), nr_override.as_deref(), build)
 }
 
 /// Verify the binaries selected by the shared pipeline before the engine loads them.
@@ -114,11 +96,8 @@ pub fn check_v07(root: &Path, cfg: &LmbConfig, hw: &discover::Hardware) -> Resul
         verify(&dlssd, true).context("invalid nvngx_dlssd.dll")?;
     }
     if matches!(active.dlss5_nr.effective.as_str(), "fp8" | "fp16") {
-        let nr = match dlss_nr_override(root, cfg) {
-            Some(path) => path,
-            None => find_dlss_nr(root, &active.dlss5_nr.effective)?
-                .context("Missing nvngx_dlssnr.dll")?,
-        };
+        let nr = find_dlss_nr(root, cfg, &active.dlss5_nr.effective)
+            .context("Missing nvngx_dlssnr.dll for the selected precision")?;
         verify(&nr, true).context("invalid nvngx_dlssnr.dll")?;
     }
     Ok(())

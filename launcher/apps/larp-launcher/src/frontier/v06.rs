@@ -199,14 +199,11 @@ pub(super) fn options(o: &Map<String>, out: &mut Map<String>, mfg: &Mfg) {
     }
 }
 
-/// Auto-pick the DLSS 5 Neural Rendering DLL build (`"fp8"` on Blackwell / RTX 50,
-/// `"fp16"` on RTX 20/30/40) and locate `nvngx_dlssnr.dll` across `bin/dlssnr/<build>`,
-/// `bin/dlssnr`, and `bin/dlss`.
+/// Auto prefers FP8 on Blackwell and FP16 on earlier RTX generations.
 pub(super) fn resolve_dlss_nr_build(requested: &str, gpu: &discover::Hardware) -> &'static str {
     match requested.trim().to_ascii_lowercase().as_str() {
         "fp8" => "fp8",
         "fp16" => "fp16",
-        "standard" => "standard",
         _ => {
             if rtx50(gpu) {
                 "fp8"
@@ -223,18 +220,11 @@ pub(super) fn find_dlss_nr_dir(
     gpu: &discover::Hardware,
 ) -> Option<PathBuf> {
     let build = resolve_dlss_nr_build(requested_build, gpu);
-    let mut candidates = vec![root.join("bin/dlssnr").join(build)];
-    if build == "fp8" {
-        candidates.push(root.join("bin/dlssnr/standard"));
-    }
-    candidates.push(root.join("bin/dlssnr"));
-    candidates.push(root.join("dlssnr").join(build));
-    candidates.push(root.join("dlssnr"));
-    candidates.push(root.join("bin/dlss-nr-compat"));
-    candidates.push(root.join("bin/dlss"));
-    candidates
-        .into_iter()
-        .find(|d| d.join("nvngx_dlssnr.dll").is_file())
+    let bin = root.join("bin");
+    let model = |precision| larp_settings_core::pipeline::nr_model_file(&bin, None, precision);
+    model(build).or_else(|| {
+        (build == "fp8" && requested_build.eq_ignore_ascii_case("auto")).then(|| model("fp16")).flatten()
+    }).and_then(|file| file.parent().map(Path::to_path_buf))
 }
 
 pub(super) fn dlss_nr(
@@ -289,15 +279,7 @@ pub(super) fn dlss_nr(
             .or_insert_with(|| val.into());
     }
     if !out.contains_key("LARP_DLSS_NR_PATH") {
-        let candidates = [
-            root.join("bin/dlssnr").join(build),
-            root.join("bin/dlssnr"),
-            root.join("bin/dlss"),
-        ];
-        if let Some(dir) = candidates
-            .into_iter()
-            .find(|d| d.join("nvngx_dlssnr.dll").is_file())
-        {
+        if let Some(dir) = find_dlss_nr_dir(root, build, gpu) {
             out.insert(
                 "LARP_DLSS_NR_PATH".into(),
                 dir.to_string_lossy().into_owned(),

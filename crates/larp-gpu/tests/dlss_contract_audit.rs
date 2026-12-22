@@ -242,9 +242,9 @@ fn contract_sharpen_defaults_to_cas_and_nr_auto_selects_fp16_on_ada_ampere() {
     assert_eq!(nr::resolve_build(None, mfg::Arch::Ada), "fp16");
     assert_eq!(nr::resolve_build(None, mfg::Arch::AmpereTuring), "fp16");
     assert_eq!(nr::resolve_build(Some(""), mfg::Arch::Ada), "fp16");
-    assert_eq!(nr::resolve_build(None, mfg::Arch::Blackwell), "standard");
-    assert_eq!(nr::resolve_build(None, mfg::Arch::Other), "standard");
-    assert_eq!(nr::resolve_build(Some("standard"), mfg::Arch::Ada), "standard");
+    assert_eq!(nr::resolve_build(None, mfg::Arch::Blackwell), "fp8");
+    assert_eq!(nr::resolve_build(None, mfg::Arch::Other), "fp16");
+    assert_eq!(nr::resolve_build(Some("standard"), mfg::Arch::Ada), "fp16");
 }
 
 #[test]
