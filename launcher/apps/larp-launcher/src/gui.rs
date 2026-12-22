@@ -1495,6 +1495,12 @@ impl AppState {
             row.set(cfg, v)
         })
     }
+    fn is_choice_row(&self, node: u32) -> bool {
+        (ROW..TITLE).contains(&node)
+            && ROWS.get((node - ROW) as usize)
+                .is_some_and(|r| matches!(r.kind, Kind::Choice | Kind::Monitor))
+    }
+
     fn row_activate(&mut self, i: usize, dir: i32, fraction: Option<f32>) -> Result<()> {
         ensure!(
             self.items().contains(&Item::Row(i)) && self.enabled(i),
@@ -1533,7 +1539,9 @@ impl AppState {
                 }
                 Ok(())
             }
-            _ if self.dropdown(i) => {
+            // The center value (dir == 0) and the gamepad's confirm button
+            // open the discrete choices. The side arrows keep their stock behavior.
+            Kind::Choice | Kind::Monitor if self.dropdown(i) || dir == 0 => {
                 self.open_choice = (self.open_choice != Some(i)).then_some(i);
                 Ok(())
             }
@@ -3783,7 +3791,13 @@ impl AppState {
                 }
                 return self.activate(
                     h.node,
-                    if h.part == Part::StepLeft { -1 } else { 1 },
+                    if self.is_choice_row(h.node) && matches!(h.part, Part::Row | Part::Value) {
+                        0
+                    } else if h.part == Part::StepLeft {
+                        -1
+                    } else {
+                        1
+                    },
                     (h.part == Part::SliderTrack)
                         .then(|| ((x - h.rect.x) / h.rect.w).clamp(0., 1.)),
                 );
@@ -3962,7 +3976,14 @@ impl AppState {
                             ACH_SET_TOASTS | ACH_SET_VOLUME | ACH_SET_POSITION
                         )))
         {
-            return self.activate(self.focus, if key == 37 { -1 } else { 1 }, None);
+            let dir = if self.is_choice_row(self.focus) && matches!(key, 13 | 32) {
+                0
+            } else if key == 37 {
+                -1
+            } else {
+                1
+            };
+            return self.activate(self.focus, dir, None);
         }
         if matches!(key, 38 | 40) && self.list_step(key) {
             return Ok(Action::None);

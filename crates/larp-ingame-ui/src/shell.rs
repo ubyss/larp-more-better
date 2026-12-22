@@ -56,9 +56,97 @@ pub mod node {
     pub const ACH_CTRL_POSITION: u32 = 227;
     pub const ACH_CTRL_SECRETS: u32 = 228;
     pub const ACH_CTRL_TEST_TOAST: u32 = 229;
+    pub const CHOICE_CANCEL: u32 = 501;
+    pub const CHOICE_CONFIRM: u32 = 502;
+    pub const CHOICE_PREV: u32 = 503;
+    pub const CHOICE_NEXT: u32 = 504;
+    pub const CHOICE_BASE: u32 = 10000;
     pub const ACH_ROW_BASE: u32 = 1000;
 }
 
+/// Source of a staged selector. Indices are UI options, not host values.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChoiceTarget {
+    Setting(SettingId),
+    AchievementToasts,
+    AchievementVolume,
+    AchievementPosition,
+}
+
+impl ChoiceTarget {
+    fn achievement(idx: usize) -> Option<Self> {
+        match idx {
+            0 => Some(Self::AchievementToasts),
+            2 => Some(Self::AchievementVolume),
+            3 => Some(Self::AchievementPosition),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Setting(id) => id.spec().label,
+            Self::AchievementToasts => "Achievement toasts",
+            Self::AchievementVolume => "Achievement volume",
+            Self::AchievementPosition => "Toast position",
+        }
+    }
+
+    pub fn options(self) -> &'static [&'static str] {
+        match self {
+            Self::Setting(id) => id.spec().options,
+            Self::AchievementToasts => &["Auto", "On", "Off"],
+            Self::AchievementPosition => &["Top Center", "Bottom Center", "Top Right", "Bottom Right"],
+            Self::AchievementVolume => &["0%", "10%", "20%", "30%", "40%", "50%", "60%", "70%", "80%", "90%", "100%"],
+        }
+    }
+
+    pub fn count(self, presets: &[Option<Line<32>>]) -> usize {
+        if self == Self::Setting(SettingId::GraphicsPreset) {
+            usize::from(value::PRESET_FIRST_SAVED) + presets.iter().flatten().count()
+        } else {
+            self.options().len()
+        }
+    }
+
+    // A removed preset leaves a hole in the host's indices, not an empty button.
+    fn host_index(self, index: u16, presets: &[Option<Line<32>>]) -> Option<u16> {
+        if self == Self::Setting(SettingId::GraphicsPreset)
+            && let Some(n) = index.checked_sub(value::PRESET_FIRST_SAVED) {
+            let (slot, _) = presets.iter().enumerate().filter(|(_, name)| name.is_some()).nth(usize::from(n))?;
+            Some(value::PRESET_FIRST_SAVED + slot as u16)
+        } else {
+            (usize::from(index) < self.options().len()).then_some(index)
+        }
+    }
+
+    pub fn choice_label(self, index: u16, presets: &[Option<Line<32>>]) -> Option<&str> {
+        let host = self.host_index(index, presets)?;
+        if self == Self::Setting(SettingId::GraphicsPreset) && let Some(slot) = host.checked_sub(value::PRESET_FIRST_SAVED) {
+            return Some(presets[usize::from(slot)].as_ref()?.as_str());
+        }
+        Some(match self.options()[usize::from(host)] { "" => "Default", label => label })
+    }
+
+    pub fn current(self, s: &Settings, a: Option<&AchievementSettingsView>, presets: &[Option<Line<32>>]) -> Option<u16> {
+        match self {
+            Self::Setting(id) => {
+                let host = s.known(id)?;
+                if id == SettingId::GraphicsPreset && host >= value::PRESET_FIRST_SAVED {
+                    (value::PRESET_FIRST_SAVED..self.count(presets) as u16).find(|&i| self.host_index(i, presets) == Some(host))
+                } else { Some(host) }
+            }
+            Self::AchievementVolume => {
+                let v = a?.volume;
+                (v <= 100 && v % 10 == 0).then_some(u16::from(v / 10))
+            }
+            Self::AchievementToasts => Some(a?.toasts as u16),
+            Self::AchievementPosition => Some(a?.position as u16),
+        }
+    }
+}
+
+pub const CHOICE_PAGE_SIZE: usize = 8;
 const ACH_CTRL_COUNT: usize = 6;
 
 const _: () = assert!(node::ACH_CTRL_TEST_TOAST < node::ROW_BASE);
@@ -319,6 +407,9 @@ pub struct OverlayShell {
     now: f64,
     sheet_open: bool,
     exit_confirm: bool,
+    choice_controls: bool,
+    choices: Option<(ChoiceTarget, u16)>,
+    choice_slot: u16,
     sheet: Anim,
     hud_hidden: bool,
     hud_vis: Anim,
@@ -387,6 +478,9 @@ impl OverlayShell {
             now: t,
             sheet_open: false,
             exit_confirm: false,
+            choice_controls: false,
+            choices: None,
+            choice_slot: 0,
             sheet: Anim::unit(0.0, SPRING_SHEET, t),
             hud_hidden: false,
             hud_vis: Anim::unit(on(hud != HudMode::Off), SPRING_SHEET, t),
@@ -432,6 +526,11 @@ impl OverlayShell {
             ach_scroll_px: 0.0,
             ach_scroll_manual: false,
         }
+    }
+
+    /// Opt into the personalized input policy without changing the stock paint/layout.
+    pub fn enable_choice_controls(&mut self) {
+        self.choice_controls = true;
     }
 
     pub fn settings(&self) -> &Settings {
@@ -800,6 +899,7 @@ impl OverlayShell {
         }
         self.end_search(t);
         self.sheet_open = false;
+        self.choices = None;
         self.exit_confirm = false;
         self.fps_base = None;
         self.input.reset_held();
@@ -1209,6 +1309,10 @@ impl OverlayShell {
     }
 
     fn ach_step_control(&mut self, ctrl_idx: usize, delta: i32, wrap: bool, t: f64, host: &mut dyn OverlayHost) {
+        if self.choice_controls && let Some(target) = ChoiceTarget::achievement(ctrl_idx) {
+            self.open_choices(target, if wrap { 0 } else { delta });
+            return;
+        }
         match ctrl_idx {
             0 => self.edit_ach_settings(t, host, |s| s.toasts = s.toasts.step(delta)),
             1 => self.edit_ach_settings(t, host, |s| s.sound = !s.sound),
@@ -1239,6 +1343,10 @@ impl OverlayShell {
 
     fn step(&mut self, id: SettingId, delta: i32, wrap: bool, t: f64, host: &mut dyn OverlayHost) {
         if self.is_locked(id) || row_disabled_reason(&self.settings, id).is_some() {
+            return;
+        }
+        if self.choice_controls && id.spec().control != Control::Toggle {
+            self.open_choices(ChoiceTarget::Setting(id), delta);
             return;
         }
         let toggle = id.spec().control == Control::Toggle;
@@ -1311,7 +1419,107 @@ impl OverlayShell {
         self.clamp_focus(t, false);
     }
 
+    fn can_choose(&self, target: ChoiceTarget) -> bool {
+        match target {
+            ChoiceTarget::Setting(id) => id.spec().control != Control::Toggle
+                && self.rows().as_slice().contains(&id)
+                && !self.is_locked(id) && row_disabled_reason(&self.settings, id).is_none(),
+            _ => self.tab == Tab::Achievements && self.achievements_enabled(),
+        }
+    }
+
+    fn open_choices(&mut self, target: ChoiceTarget, step: i32) {
+        if !self.can_choose(target) { return; }
+        let count = target.count(&self.saved_presets) as i32;
+        let initial = target.current(&self.settings, Some(&self.achievements.settings), &self.saved_presets);
+        let selected = match (initial, step) {
+            (Some(current), d) => (i32::from(current) + d).rem_euclid(count) as u16,
+            (None, d) if d < 0 => (count - 1) as u16,
+            (None, _) => 0,
+        };
+        self.choices = Some((target, selected));
+        self.choice_slot = selected % CHOICE_PAGE_SIZE as u16;
+        self.input.reset_held();
+        self.relayout();
+    }
+
+    fn stage(&mut self, target: ChoiceTarget, index: u16) {
+        self.stage_at(target, index, index % CHOICE_PAGE_SIZE as u16);
+    }
+
+    fn stage_at(&mut self, target: ChoiceTarget, index: u16, preferred_slot: u16) {
+        if let Some((_, old)) = self.choices && usize::from(old) / CHOICE_PAGE_SIZE != usize::from(index) / CHOICE_PAGE_SIZE {
+            self.relayout();
+        }
+        self.choices = Some((target, index));
+        self.choice_slot = preferred_slot;
+    }
+
+    fn move_choice(&mut self, target: ChoiceTarget, index: u16, dir: Dir) {
+        let count = target.count(&self.saved_presets) as i32;
+        let index = i32::from(index);
+        let delta = if matches!(dir, Dir::Up | Dir::Left) { -1 } else { 1 };
+        if count <= 2 || matches!(dir, Dir::Left | Dir::Right) {
+            // Horizontal input steps through all options, including one-row selectors.
+            self.stage(target, (index + delta).rem_euclid(count) as u16);
+        } else {
+            let rows = (count + 1) / 2;
+            let row = (index / 2 + delta).rem_euclid(rows);
+            let ideal = row * 2 + i32::from(self.choice_slot % 2);
+            self.stage_at(target, ideal.min(count - 1) as u16, (ideal % CHOICE_PAGE_SIZE as i32) as u16);
+        }
+    }
+
+    fn page_choices(&mut self, target: ChoiceTarget, index: u16, delta: i32) {
+        let max = target.count(&self.saved_presets) as i32 - 1;
+        let page = i32::from(index) / CHOICE_PAGE_SIZE as i32;
+        if (0..=max / CHOICE_PAGE_SIZE as i32).contains(&(page + delta)) {
+            let ideal = (page + delta) * CHOICE_PAGE_SIZE as i32 + i32::from(self.choice_slot);
+            self.stage_at(target, ideal.min(max) as u16, self.choice_slot);
+        }
+    }
+
+    fn close_choices(&mut self) {
+        self.choices = None;
+        self.input.reset_held();
+        self.relayout();
+    }
+
+    fn choose(&mut self, target: ChoiceTarget, value: u16, t: f64, host: &mut dyn OverlayHost) {
+        self.close_choices();
+        if !self.can_choose(target) { return; }
+        let Some(value) = target.host_index(value, &self.saved_presets) else { return; };
+        use crate::achievements::{AchievementToastPosition, AchievementToastsMode};
+        match target {
+            ChoiceTarget::Setting(id) => self.edit(id, value, t, host),
+            ChoiceTarget::AchievementToasts => self.edit_ach_settings(t, host, |s| {
+                s.toasts = AchievementToastsMode::Auto.step(i32::from(value));
+            }),
+            ChoiceTarget::AchievementVolume => self.edit_ach_settings(t, host, |s| s.volume = (10 * value) as u8),
+            ChoiceTarget::AchievementPosition => self.edit_ach_settings(t, host, |s| {
+                s.position = AchievementToastPosition::TopCenter.step(i32::from(value));
+            }),
+        }
+    }
+
     fn apply(&mut self, action: Action, t: f64, host: &mut dyn OverlayHost) {
+        if let Some((target, selected)) = self.choices {
+            match action {
+                Action::Nav(dir) => {
+                    self.focus_visible = true;
+                    self.move_choice(target, selected, dir);
+                }
+                Action::PrevTab => self.page_choices(target, selected, -1),
+                Action::NextTab => self.page_choices(target, selected, 1),
+                Action::Activate => self.choose(target, selected, t, host),
+                Action::Back => self.close_choices(),
+                Action::ToggleSheet => self.close_sheet(t),
+                Action::Click { x, y, displayed } => self.click(x, y, displayed, t, host),
+                Action::Scroll(n) => self.page_choices(target, selected, -i32::from(n.signum())),
+                _ => {}
+            }
+            return;
+        }
         match action {
             Action::ToggleSheet => {
                 if self.sheet_open {
@@ -1363,6 +1571,7 @@ impl OverlayShell {
                     }
                 } else {
                     match self.focused() {
+                        Some(id) if self.choice_controls && id.spec().control != Control::Toggle => self.open_choices(ChoiceTarget::Setting(id), 0),
                         Some(id) => self.step(id, 1, true, t, host),
                         None if self.exit_game_focused() => self.exit_game(t, host),
                         None if self.bundle_focused() => {
@@ -1474,6 +1683,20 @@ impl OverlayShell {
         let Some(hit) = self.hit(x, y, displayed) else {
             return;
         };
+        if let Some((target, selected)) = self.choices {
+            match hit.node {
+                node::CHOICE_CANCEL | node::SCRIM => self.close_choices(),
+                node::CHOICE_CONFIRM => self.choose(target, selected, t, host),
+                node::CHOICE_PREV => self.page_choices(target, selected, -1),
+                node::CHOICE_NEXT => self.page_choices(target, selected, 1),
+                n if n >= node::CHOICE_BASE && ((n - node::CHOICE_BASE) as usize) < target.count(&self.saved_presets) => {
+                    self.stage(target, (n - node::CHOICE_BASE) as u16);
+                    self.focus_visible = true;
+                }
+                _ => {}
+            }
+            return;
+        }
         let row_end = node::ROW_BASE + SETTING_COUNT as u32;
         let tab_end = node::TAB_BASE + Tab::ALL.len() as u32;
         match hit.node {
@@ -1547,6 +1770,7 @@ impl OverlayShell {
                 };
                 self.set_focus(i, t, false);
                 match hit.part {
+                    Part::Label if self.choice_controls && id.spec().control != Control::Toggle => self.open_choices(ChoiceTarget::Setting(id), 0),
                     Part::StepLeft => self.step(id, -1, false, t, host),
                     Part::StepRight => self.step(id, 1, false, t, host),
                     Part::Toggle => self.step(id, 1, true, t, host),
@@ -1644,6 +1868,7 @@ impl OverlayShell {
             sheet_open: self.sheet_open && !self.prewarm_only,
             native_pause: self.pause == GamePauseState::NativePauseMenu,
             exit_confirm: self.exit_confirm,
+            choices: self.choices,
             tab: self.tab,
             tab_pos: self.tab_pos.value(t),
             mode: self.view_mode,
@@ -2025,6 +2250,84 @@ mod tests {
         r.key(Key::Other(0xBF));
         typed(&mut r, "mirror");
         assert!(r.shell.rows().as_slice().contains(&SettingId::RawMirrorQuality), "{:?}", r.shell.rows().as_slice());
+    }
+
+    #[test]
+    fn selector_mouse_and_controller_confirm_cancel_on_displayed_frames() {
+        let mut r = Rig::quiet();
+        r.shell.enable_choice_controls();
+        r.open_settled();
+        let id = SettingId::FrameGen;
+        r.focus(id);
+        r.advance(1.0);
+        r.build();
+        let before = r.shell.settings().get(id);
+        let next = (before + 1) % id.spec().options.len() as u16;
+        let click = |r: &mut Rig, node, part| {
+            let pos = r.hit_center(node, part);
+            let frame = r.packet.stamp();
+            r.click(pos, frame);
+            r.build();
+        };
+        click(&mut r, node::ROW_BASE + id.index() as u32, Some(Part::Label));
+        assert_eq!(r.shell.choices, Some((ChoiceTarget::Setting(id), before)));
+        click(&mut r, node::CHOICE_BASE + u32::from(next), None);
+        assert!(r.host.persisted.is_empty(), "staging must not change the renderer");
+        click(&mut r, node::CHOICE_CANCEL, None);
+        assert_eq!(r.shell.settings().get(id), before);
+        r.pad(PadButton::A);
+        r.pad(PadButton::DpadRight);
+        r.pad(PadButton::A);
+        assert_eq!(r.host.persisted, vec![(id, next)]);
+    }
+
+    #[test]
+    fn selector_pages_keep_column_across_short_final_page_and_skip_absent_presets() {
+        let mut r = Rig::quiet();
+        r.shell.enable_choice_controls();
+        r.open_settled();
+        let id = SettingId::HdrPeak;
+        r.focus(id);
+        r.key(Key::Enter);
+        let target = ChoiceTarget::Setting(id);
+        assert!(r.shell.choices.is_some());
+        let count = target.options().len();
+        let previous = (count - 1) / CHOICE_PAGE_SIZE * CHOICE_PAGE_SIZE - 1;
+        r.shell.stage(target, previous as u16);
+        r.pad(PadButton::Rb);
+        assert_eq!(r.shell.choices.unwrap().1 as usize, count - 1);
+        r.pad(PadButton::Lb);
+        assert_eq!(r.shell.choices.unwrap().1 as usize, previous);
+        r.pad(PadButton::B);
+        assert!(r.host.persisted.is_empty());
+        let target = ChoiceTarget::Setting(SettingId::GraphicsPreset);
+        let saved = [None, Some(Line::format(format_args!("Mine"))), None, None];
+        let first = value::PRESET_FIRST_SAVED;
+        assert_eq!(target.count(&saved), usize::from(first + 1));
+        assert_eq!(target.choice_label(first, &saved), Some("Mine"));
+        assert_eq!(target.host_index(first, &saved), Some(first + 1));
+        assert_eq!(target.host_index(first + 1, &saved), None);
+    }
+
+    #[test]
+    fn personalized_choices_are_staged_paged_and_cancelled_or_committed_once() {
+        let mut r = Rig::quiet();
+        r.shell.enable_choice_controls();
+        r.open_settled();
+        let id = SettingId::FrameGen;
+        r.focus(id);
+        let before = r.shell.settings().get(id);
+        r.key(Key::Right);
+        let staged = r.shell.choices.expect("choice opened").1;
+        assert_ne!(staged, before);
+        assert_eq!(r.shell.settings().get(id), before);
+        r.key(Key::Escape);
+        assert!(r.shell.choices.is_none());
+        assert_eq!(r.shell.settings().get(id), before);
+        r.key(Key::Right);
+        r.key(Key::Enter);
+        assert!(r.shell.choices.is_none());
+        assert_eq!(r.shell.settings().get(id), staged);
     }
 
     #[test]

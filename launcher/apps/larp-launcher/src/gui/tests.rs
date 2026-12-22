@@ -18,6 +18,45 @@ fn app(dir: &Path) -> Result<AppState> {
 }
 
 #[test]
+fn clicking_a_discrete_value_opens_options_without_applying_until_confirmed() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let mut a = app(temp.path())?;
+    a.goto(Page::Graphics);
+    let row = key("upscaler");
+    a.settings_search = "upscaler".into();
+    show(&mut a, "upscaler")?;
+    let before = ROWS[row].value(&a.settings);
+    // Click the actual painted value between the two existing arrow controls.
+    let h = a.hits.iter().find(|h| h.node == ROW + row as u32 && h.part == Part::Row).unwrap();
+    let point = (h.rect.right() - 173., h.rect.y + 30.);
+    a.input(Input::Down(point.0, point.1))?;
+    a.input(Input::Up(point.0, point.1))?;
+    assert_eq!(a.open_choice, Some(row));
+    assert_eq!(ROWS[row].value(&a.settings), before);
+    a.input(Input::Key(27))?;
+    assert!(a.open_choice.is_none());
+    assert_eq!(ROWS[row].value(&a.settings), before);
+
+    // D-pad + confirm also selects directly, without cycling other values.
+    a.input(Input::Pad(0))?; // switch from keyboard before focusing this row
+    a.focus = ROW + row as u32;
+    a.input(Input::Pad(4096))?;
+    assert_eq!(a.open_choice, Some(row));
+    let choices = a.choices(row);
+    let (index, (value, _)) = choices.iter().enumerate().find(|(_, (v, _))| v != &before).unwrap();
+    frame(&mut a)?;
+    for _ in 0..=index {
+        a.input(Input::Pad(2))?;
+    }
+    frame(&mut a)?;
+    assert_eq!(a.focus, CHOICE + index as u32);
+    a.input(Input::Pad(4096))?;
+    assert_eq!(ROWS[row].value(&a.settings), *value);
+    assert!(a.open_choice.is_none());
+    Ok(())
+}
+
+#[test]
 fn first_person_fov_row_is_marked_experimental() {
     assert_eq!(
         ROWS[key("first_person_fov")].title,

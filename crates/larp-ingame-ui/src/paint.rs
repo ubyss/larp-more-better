@@ -145,6 +145,7 @@ pub struct View {
     pub sheet_open: bool,
     pub native_pause: bool,
     pub exit_confirm: bool,
+    pub choices: Option<(crate::shell::ChoiceTarget, u16)>,
     pub tab: Tab,
     pub tab_pos: f32,
     pub mode: ViewMode,
@@ -308,6 +309,12 @@ fn sheet(p: &mut Painter, v: &View, achievements: Option<&AchievementsSnapshot>)
 
     let x = sheet.x + PAD;
     let right = sheet.right() - PAD;
+    if let Some((target, selected)) = v.choices {
+        p.text(target.label(), x, 88.0, ty::TITLE_L, vd::TEXT_PRIMARY, false);
+        choice_grid(p, v, target, selected, achievements, x, right, sheet.bottom() - GAP);
+        p.pop_clip();
+        return;
+    }
     header(p, v, x, right);
     tabs(p, v, x, right);
 
@@ -388,6 +395,88 @@ fn sheet(p: &mut Painter, v: &View, achievements: Option<&AchievementsSnapshot>)
         glyph_bar(p, v, x, cy);
     }
     p.pop_clip();
+}
+
+fn choice_space(count: usize) -> (f32, f32) {
+    let page = crate::shell::CHOICE_PAGE_SIZE as usize;
+    let rows = count.min(page).div_ceil(2).max(1);
+    (rows as f32, if count > page { 122.0 } else { 78.0 })
+}
+
+fn choice_grid(
+    p: &mut Painter, v: &View, target: crate::shell::ChoiceTarget, selected: u16,
+    achievements: Option<&AchievementsSnapshot>, x: f32, right: f32, bottom: f32,
+) {
+    let count = target.count(&v.saved_presets);
+    let current = target.current(&v.settings, achievements.map(|s| &s.settings), &v.saved_presets);
+    let top = 144.0;
+    let width = (right - x - GAP) * 0.5;
+    for (offset, title, index, color) in [
+        (18.0, "Current", current, vd::TEXT_PRIMARY),
+        (48.0, "Selected", Some(selected), vd::ACCENT_CYAN),
+    ] {
+        let value = index.and_then(|i| target.choice_label(i, &v.saved_presets)).unwrap_or("--");
+        p.text(title, x, top + offset, ty::CAPTION, vd::TEXT_SECONDARY, false);
+        p.text_right(value, right, top + offset, ty::LABEL, color, false);
+    }
+    let grid_y = ROWS_TOP + 20.0;
+    let page_size = crate::shell::CHOICE_PAGE_SIZE as usize;
+    let pages = count.div_ceil(page_size).max(1);
+    let page = (usize::from(selected) / page_size).min(pages - 1);
+    let start = page * page_size;
+    let end = (start + page_size).min(count);
+    let (rows, reserve) = choice_space(count);
+    let pitch = ((bottom - grid_y - reserve) / rows).clamp(24.0, 56.0);
+    let cell_h = pitch - 6.0;
+    for (cell, index) in (start..end).enumerate() {
+        let r = Rect::new(x + (width + GAP) * (cell % 2) as f32, grid_y + pitch * (cell / 2) as f32, width, cell_h);
+        let applied = current == Some(index as u16);
+        let highlighted = selected == index as u16;
+        if highlighted {
+            focus_frame(p, r);
+        } else {
+            p.rect(r, vd::SURFACE_RAISED, 7.0);
+        }
+        let Some(label) = target.choice_label(index as u16, &v.saved_presets) else { continue; };
+        let cy = r.y + r.h * 0.5;
+        p.push_clip(r);
+        p.text(label, r.x + 13.0, cy + 5.0, ty::LABEL,
+            if highlighted || applied { vd::TEXT_PRIMARY } else { vd::TEXT_SECONDARY }, false);
+        if applied {
+            p.rect(Rect::new(r.right() - 16.0, cy - 3.0, 6.0, 6.0), vd::ACCENT_CYAN, 3.0);
+        }
+        p.pop_clip();
+        p.hit(node::CHOICE_BASE + index as u32, Part::Button, r);
+    }
+    let mut y = grid_y + pitch * rows + GAP;
+    if pages > 1 {
+        let nav_w = width.min(112.0);
+        if page > 0 {
+            footer_button(p, v, Rect::new(x, y, nav_w, 32.0), usize::MAX, "Previous", node::CHOICE_PREV);
+        }
+        if page + 1 < pages {
+            footer_button(p, v, Rect::new(right - nav_w, y, nav_w, 32.0), usize::MAX, "Next", node::CHOICE_NEXT);
+        }
+        let caption = Line::<32>::format(format_args!("Page {} of {pages}", page + 1));
+        p.text_center(caption.as_str(), (x + right) * 0.5, y + 21.0, ty::CAPTION, vd::TEXT_SECONDARY);
+        y += 32.0 + GAP;
+    }
+    for (left, cue, label, id) in [
+        (x, Cue::Back, "Cancel", node::CHOICE_CANCEL),
+        (x + width + GAP, Cue::Change, "Confirm", node::CHOICE_CONFIRM),
+    ] {
+        let r = Rect::new(left, y, width, 46.0);
+        let primary = id == node::CHOICE_CONFIRM;
+        p.rect(r, if primary { WHITE } else { vd::SURFACE_HOVER }, 23.0);
+        let cy = y + 23.0;
+        let gw = glyph_width(p, v.device, cue);
+        let label_w = p.measure(label, FOOTER_TYPE, false);
+        let start = left + (width - label_w - gw - 10.0) * 0.5;
+        glyph(p, v.device, cue, start, cy);
+        p.text(label, start + gw + 10.0, cy + 5.0, FOOTER_TYPE,
+            if primary { Rgba::hex(0x101722) } else { WHITE }, false);
+        p.hit(id, Part::Button, r);
+    }
 }
 
 fn export_button(p: &mut Painter, v: &View, r: Rect) {

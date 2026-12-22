@@ -257,6 +257,9 @@ pub fn install(host: Box<dyn OverlayHost + Send>, saved: Settings, bench: bool) 
     let display = host.current_display_info();
     let t = now();
     let mut shell = OverlayShell::new(boot_settings(saved, bench), display, t);
+    if !bench {
+        shell.enable_choice_controls();
+    }
     shell.adopt_timing(&*host);
     shell.set_pause_state(GamePauseState::Loading, t);
     let text = if bench { None } else { adopt_headings(&mut shell) };
