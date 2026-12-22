@@ -1,2 +1,5 @@
 index.sig binary
 fixture.pub binary
+# Embedded fixtures are verified byte-for-byte against the signed upstream index.
+*.json text eol=lf
+index.sha256 text eol=lf
