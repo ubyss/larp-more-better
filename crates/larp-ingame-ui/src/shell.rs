@@ -3456,6 +3456,49 @@ mod tests {
     }
 
     #[test]
+    fn exit_game_mouse_requires_a_second_click_and_cancels_on_close() {
+        let mut r = Rig::quiet();
+        let stamp = r.open_settled();
+        let at = r.hit_center(node::EXIT_GAME, None);
+        r.click(at, stamp);
+        assert!(r.shell.view().exit_confirm);
+        assert_eq!(r.host.exits, 0);
+
+        r.key(Key::Escape);
+        let stamp = r.open_settled();
+        assert!(!r.shell.view().exit_confirm);
+        let at = r.hit_center(node::EXIT_GAME, None);
+        r.click(at, stamp);
+        assert_eq!(r.host.exits, 0, "a previous click must not carry over");
+        r.build();
+        r.click(at, r.packet.stamp());
+        assert_eq!(r.host.exits, 1);
+        assert!(!r.shell.sheet_open);
+    }
+
+    #[test]
+    fn exit_game_pad_disarms_when_leaving_the_button() {
+        let mut r = Rig::quiet();
+        r.open_settled();
+        for _ in 0..r.shell.rows().len() {
+            r.pad(PadButton::DpadDown);
+        }
+        r.pad(PadButton::DpadRight);
+        r.pad(PadButton::DpadRight);
+        assert!(r.shell.exit_game_focused());
+        r.pad(PadButton::A);
+        assert!(r.shell.view().exit_confirm);
+        r.pad(PadButton::DpadLeft);
+        assert!(!r.shell.view().exit_confirm);
+        r.pad(PadButton::DpadRight);
+        r.pad(PadButton::A);
+        assert_eq!(r.host.exits, 0);
+        r.pad(PadButton::A);
+        assert_eq!(r.host.exits, 1);
+        assert!(!r.shell.sheet_open);
+    }
+
+    #[test]
     fn v070_exit_game_clamped_and_dlss_rr_dimming_work_in_quick_panel() {
         use crate::settings::row_disabled_reason;
 
