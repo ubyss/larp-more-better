@@ -548,7 +548,7 @@ impl SettingId {
     }
 }
 
-pub const UNLISTED: [SettingId; 2] = [SettingId::DlssNr, SettingId::RrRtBlend];
+pub const UNLISTED: [SettingId; 1] = [SettingId::RrRtBlend];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Control {
@@ -1088,7 +1088,7 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
         options: OFF_ON,
         default: 0,
         blurb: [
-            "Experimental: relights upscaled frames with NVIDIA DLSS 5.",
+            "Neural rendering on the final picture, before frame generation.",
             "Needs DLSS or RR and a supported driver; falls back if absent.",
         ],
     },
@@ -1926,7 +1926,7 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
         control: Control::Choice,
         options: &["Auto", "FP8", "FP16"],
         default: 0,
-        blurb: ["FP8 is faster on cards that support it.", "Takes effect the next time the game starts."],
+        blurb: ["Auto prefers FP8 on RTX 50. Each build needs its own model.", "Takes effect the next time the game starts."],
     },
     SettingSpec {
         id: SettingId::FrameWarpWithFg,
@@ -3480,7 +3480,10 @@ mod tests {
 
     #[test]
     fn hidden_settings_stay_out_of_tabs_and_search() {
-        let hidden = [SettingId::DlssNr, SettingId::RrRtBlend];
+        let hidden = [SettingId::RrRtBlend];
+        for id in [SettingId::DlssNr, SettingId::DlssNrBuild] {
+            assert!(Rows::for_tab(Tab::Experimental, true).as_slice().contains(&id));
+        }
         assert_eq!(UNLISTED, hidden);
         for tab in Tab::ALL {
             for advanced in [false, true] {
